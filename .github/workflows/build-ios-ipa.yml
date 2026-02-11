@@ -1,0 +1,173 @@
+name: Build iOS IPA (TrollStore)
+
+on:
+  workflow_dispatch:
+    inputs:
+      fix_save_bug:
+        description: "Patch StorageManager for iOS save compatibility"
+        required: false
+        default: "true"
+      optimize_notch:
+        description: "Inject viewport-fit=cover"
+        required: false
+        default: "true"
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "20"
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout branch content
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Validate RPG Maker files
+        shell: bash
+        run: |
+          if [ ! -d "www" ]; then
+            echo "Missing www directory in repository root."
+            exit 1
+          fi
+          if [ ! -f "www/index.html" ]; then
+            echo "Missing www/index.html."
+            exit 1
+          fi
+
+      - name: Auto patch StorageManager (MV/MZ)
+        shell: bash
+        run: |
+          set -e
+          FIX_SAVE_BUG="${{ inputs.fix_save_bug }}"
+
+          patch_manager_file() {
+            local file="$1"
+            echo "Patching $file"
+
+            if grep -q "StorageManager.isLocalMode" "$file"; then
+              sed -i '' -E '/StorageManager\.isLocalMode\s*=\s*function\s*\(\)/,/^[[:space:]]*};/c\
+StorageManager.isLocalMode = function() {\
+    return false;\
+};' "$file"
+            fi
+
+            if [ "$FIX_SAVE_BUG" = "true" ]; then
+              if grep -q "StorageManager.isLocalStorageMode" "$file"; then
+                sed -i '' -E '/StorageManager\.isLocalStorageMode\s*=\s*function\s*\(\)/,/^[[:space:]]*};/c\
+StorageManager.isLocalStorageMode = function() {\
+    return true;\
+};' "$file"
+              else
+                cat <<'EOF' >> "$file"
+
+StorageManager.isLocalStorageMode = function() {
+    return true;
+};
+EOF
+              fi
+            fi
+          }
+
+          if [ -f "www/js/rpg_managers.js" ]; then
+            patch_manager_file "www/js/rpg_managers.js"
+          fi
+
+          if [ -f "www/js/rmmz_managers.js" ]; then
+            patch_manager_file "www/js/rmmz_managers.js"
+          fi
+
+      - name: Optimize viewport for notch iPhones
+        if: ${{ inputs.optimize_notch == 'true' }}
+        shell: bash
+        run: |
+          set -e
+
+          if grep -qi 'name=["'"'"']viewport["'"'"']' www/index.html; then
+            if ! grep -qi 'viewport-fit=cover' www/index.html; then
+              sed -i '' -E 's/(name=["'"'"']viewport["'"'"'][^>]*content=["'"'"'][^"'"'"'>]*)(["'"'"'])/\1, viewport-fit=cover\2/i' www/index.html
+            fi
+          else
+            sed -i '' '/<head>/a\
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">' www/index.html
+          fi
+
+      - name: Bootstrap Capacitor project
+        shell: bash
+        run: |
+          set -e
+
+          if [ ! -f package.json ]; then
+            cat <<'EOF' > package.json
+{
+  "name": "rpgmaker-ios-build",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@capacitor/core": "^7.4.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.4.3",
+    "@capacitor/ios": "^7.4.3"
+  }
+}
+EOF
+          fi
+
+          npm install
+
+          if [ ! -f capacitor.config.ts ] && [ ! -f capacitor.config.json ]; then
+            npx cap init "RPGMakerIOS" "com.rpgmaker.ios" --web-dir=www --npm-client npm --yes
+          fi
+
+          if [ ! -d ios ]; then
+            npx cap add ios
+          fi
+
+          npx cap sync ios
+
+      - name: Build unsigned iOS app
+        shell: bash
+        run: |
+          set -e
+
+          xcodebuild \
+            -workspace ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Package IPA (Payload)
+        shell: bash
+        run: |
+          set -e
+
+          APP_PATH=$(find build -type d -name "App.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "App.app not found after xcodebuild"
+            exit 1
+          fi
+
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/App.app
+          zip -qry RPGMaker-iOS.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpgmaker-ipa
+          path: RPGMaker-iOS.ipa
+          retention-days: 7
+
